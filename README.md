@@ -106,6 +106,21 @@ share-sheet-first with a separate, clearly labelled plain-G-code
 option. The old Save buttons were removed — the share sheet already
 includes “Save to Files”, without depending on the broken picker.
 
+### v1.3.1: bed-type selector fix
+
+The bundled `project_settings.config` is Bambu Studio's own output
+for a baseline job that used the Cool Plate, so its `curr_bed_type`
+selector said “Cool Plate” — while the G-code header, the plate
+metadata and the bed temperatures SlicePad emits all target the
+A1 mini's default Textured PEI Plate. The per-slice patcher updated
+the textured-plate temperatures but missed the selector itself.
+v1.3.1 sets the selector to “Textured PEI Plate” in both the bundled
+file and the patcher, and the CI gate now fails the build if the
+packaged app's bundled settings name any other plate. (The printer
+takes its plate/Z behaviour from the G-code and its own plate
+detection, so this never affected a print; it made the settings file
+contradict the G-code inside the same container.)
+
 ## Printer setup (one time)
 
 1. On the A1 mini: **Settings → Network → LAN Only Mode: ON**, and

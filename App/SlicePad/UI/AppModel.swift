@@ -442,6 +442,11 @@ final class AppModel: ObservableObject {
         setArr("nozzle_temperature_initial_layer", "\(s.effNozzleTemp)")
         setArr("textured_plate_temp", "\(s.effBedTemp)")
         setArr("textured_plate_temp_initial_layer", "\(s.effBedTemp)")
+        // The golden file was generated for a Cool Plate job; SlicePad
+        // only ever slices for the A1 mini's default Textured PEI Plate,
+        // so the selector must agree with the temps patched above and
+        // with the G-code header (v1.3.1 fix — this key was missed).
+        setLike("curr_bed_type", "Textured PEI Plate")
         setLike("layer_height", AppModel.fmt(s.layerHeight))
         setLike("initial_layer_print_height", AppModel.fmt(s.firstLayerHeight))
         setLike("wall_loops", "\(s.wallCount)")

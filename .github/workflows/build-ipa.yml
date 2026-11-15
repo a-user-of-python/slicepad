@@ -64,7 +64,17 @@ jobs:
                   ok = False
           version = plist.get("CFBundleShortVersionString")
           print(f"CFBundleShortVersionString = {version!r}")
-          if version != "1.3":
+          if version != "1.3.1":
+              ok = False
+          # The bundled project settings must name the plate SlicePad
+          # actually slices for (the golden file originally said
+          # "Cool Plate"; v1.3.1 fixed the selector).
+          import json
+          with open("Payload/SlicePad.app/project_settings.json") as fh:
+              settings = json.load(fh)
+          bed = settings.get("curr_bed_type")
+          print(f"curr_bed_type = {bed!r}")
+          if bed != "Textured PEI Plate":
               ok = False
           sys.exit(0 if ok else 1)
           PY
