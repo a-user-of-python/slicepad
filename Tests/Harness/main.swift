@@ -375,6 +375,44 @@ check("outputs_name_matcher",
         && !isSliceOutputFileName("a.3mf"))
 try? FileManager.default.removeItem(at: outRoot)
 
+// MARK: - FTP reply buffer (v1.3.2 crash regression tests)
+//
+// The 1.3.1 uploader split replies with String indices and trapped
+// on-device (EXC_BREAKPOINT in drainBuffer) on the printer's first
+// replies. The byte-based buffer must handle every framing the old
+// code faced: split chunks, split CRLF, pipelined replies, multi-line
+// replies, bare-LF terminators and non-UTF-8 bytes.
+
+var ftpBuf = FTPReplyBuffer()
+check("ftp_no_line_yet", ftpBuf.nextLine() == nil)
+ftpBuf.append(Data("220 Ready\r\n".utf8))
+check("ftp_single_line", ftpBuf.nextLine() == "220 Ready")
+check("ftp_drained", ftpBuf.nextLine() == nil && ftpBuf.bufferedByteCount == 0)
+
+var ftpSplit = FTPReplyBuffer()
+ftpSplit.append(Data("220 Rea".utf8))
+check("ftp_partial_waits", ftpSplit.nextLine() == nil)
+ftpSplit.append(Data("dy\r".utf8))
+check("ftp_split_crlf_waits", ftpSplit.nextLine() == nil)
+ftpSplit.append(Data("\n331 Go\r\n".utf8))
+check("ftp_split_lines", ftpSplit.nextLine() == "220 Ready" && ftpSplit.nextLine() == "331 Go")
+
+var ftpPipe = FTPReplyBuffer()
+ftpPipe.append(Data("220-First\r\n220 Second\r\n230 OK\n".utf8))
+check("ftp_pipelined_lines",
+      ftpPipe.nextLine() == "220-First" && ftpPipe.nextLine() == "220 Second"
+        && ftpPipe.nextLine() == "230 OK" && ftpPipe.nextLine() == nil)
+
+var ftpBad = FTPReplyBuffer()
+ftpBad.append(Data([0x32, 0x32, 0x30, 0x20, 0xFF, 0xFE, 0x0D, 0x0A]))
+let badLine = ftpBad.nextLine() ?? ""
+check("ftp_non_utf8_survives", badLine.hasPrefix("220") && ftpBad.nextLine() == nil,
+      "got \(badLine.debugDescription)")
+
+check("ftp_multiline_detect",
+      ftpReplyIsMultilineStart("220-Hello") && !ftpReplyIsMultilineStart("220 Hello")
+        && !ftpReplyIsMultilineStart("220") && !ftpReplyIsMultilineStart(""))
+
 // MARK: - Sample outputs for CI artifact inspection
 
 let outDir = root + "/harness-out"

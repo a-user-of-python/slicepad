@@ -106,6 +106,24 @@ share-sheet-first with a separate, clearly labelled plain-G-code
 option. The old Save buttons were removed — the share sheet already
 includes “Save to Files”, without depending on the broken picker.
 
+### v1.3.2: send-over-WiFi crash fix
+
+First device report of a WiFi send (2026-11-15): the app crashed the
+moment Send was tapped. The crash report (SlicePad 1.3.1 build 5)
+convicted the FTP control-channel reply parser: EXC_BREAKPOINT in
+`FTPUploader.drainBuffer` via `_StringGuts.validateCharacterIndex` —
+the old code split the reply stream with String indices
+(`range(of:)` / `removeSubrange`) on a mutating buffer, re-entered
+from its own reply-waiter chain, and trapped on an invalid character
+index as the printer's first replies arrived. v1.3.2 replaces it
+with `FTPReplyBuffer` (Core): raw byte offsets only, lines decoded
+once complete, no String indices, non-re-entrant drain. The harness
+gained regression tests for the framings involved (split chunks,
+split CRLF, pipelined and multi-line replies, bare LF, non-UTF-8
+bytes). Also hardened while there: the PASV reply parser now
+validates every field as a byte (0–255) before the port is used as a
+UInt16, and the NWEndpoint port force-unwrap is gone.
+
 ### v1.3.1: bed-type selector fix
 
 The bundled `project_settings.config` is Bambu Studio's own output

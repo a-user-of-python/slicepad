@@ -40,7 +40,8 @@ final class FTPUploader {
 
     private var control: NWConnection?
     private var dataConnection: NWConnection?
-    private var receiveBuffer = ""
+    private var replyBuffer = FTPReplyBuffer()
+    private var draining = false
     private var replyWaiter: ((Int, String) -> Void)?
     private var timeoutWork: DispatchWorkItem?
     private var completion: ((Result<Void, Error>, [String]) -> Void)?
@@ -54,10 +55,13 @@ final class FTPUploader {
         self.completion = completion
         steps = []
         finished = false
-        receiveBuffer = ""
+        replyBuffer = FTPReplyBuffer()
         step("Connecting to \(host):990 (implicit FTPS) …")
 
-        let conn = makeTLSConnection(host: host, port: 990)
+        guard let conn = makeTLSConnection(host: host, port: 990) else {
+            finish(.failure(UploadError.connectionFailed("could not create connection")))
+            return
+        }
         control = conn
         conn.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
@@ -121,7 +125,10 @@ final class FTPUploader {
                 return
             }
             self.step("Data channel: \(host):\(port) (PASV-advertised IP ignored)")
-            let dataConn = self.makeTLSConnection(host: host, port: UInt16(port))
+            guard let dataConn = self.makeTLSConnection(host: host, port: UInt16(port)) else {
+                self.finish(.failure(UploadError.stepFailed("PASV port unusable: \(port)")))
+                return
+            }
             self.dataConnection = dataConn
             dataConn.stateUpdateHandler = { [weak self] state in
                 guard let self else { return }
@@ -199,7 +206,7 @@ final class FTPUploader {
         var collected: [String] = []
         replyWaiter = { [weak self] code, line in
             guard let self else { return }
-            if line.count > 3, line[line.index(line.startIndex, offsetBy: 3)] == "-" {
+            if ftpReplyIsMultilineStart(line) {
                 multilineCode = code
                 collected.append(line)
                 return // keep waiting for the terminating line
@@ -219,8 +226,8 @@ final class FTPUploader {
     private func receiveControl() {
         control?.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] data, _, isComplete, error in
             guard let self else { return }
-            if let data, !data.isEmpty, let text = String(data: data, encoding: .utf8) {
-                self.receiveBuffer += text
+            if let data, !data.isEmpty {
+                self.replyBuffer.append(data)
                 self.drainBuffer()
             }
             if error != nil || isComplete {
@@ -234,9 +241,15 @@ final class FTPUploader {
     }
 
     private func drainBuffer() {
-        while let range = receiveBuffer.range(of: "\r\n") ?? receiveBuffer.range(of: "\n") {
-            let line = String(receiveBuffer[..<range.lowerBound])
-            receiveBuffer.removeSubrange(...range.upperBound)
+        // Not re-entrant: a waiter handler that registers the next waiter
+        // calls back into drainBuffer (see awaitReply); the outer loop
+        // then keeps feeding buffered lines to the new waiter. (The
+        // pre-1.3.2 implementation indexed into a mutating String here
+        // and trapped on invalid character indices on-device.)
+        guard !draining else { return }
+        draining = true
+        defer { draining = false }
+        while let line = replyBuffer.nextLine() {
             guard line.count >= 3, let code = Int(line.prefix(3)) else { continue }
             replyWaiter?(code, line)
             if finished { return }
@@ -245,7 +258,7 @@ final class FTPUploader {
 
     // MARK: - Connection factory / finish
 
-    private func makeTLSConnection(host: String, port: UInt16) -> NWConnection {
+    private func makeTLSConnection(host: String, port: UInt16) -> NWConnection? {
         // Same accept-any-cert TLS as the MQTT connection: the printer's
         // cert is self-signed. LAN printer connections only.
         let tlsOptions = NWProtocolTLS.Options()
@@ -255,8 +268,9 @@ final class FTPUploader {
             DispatchQueue.main
         )
         let parameters = NWParameters(tls: tlsOptions, tcp: NWProtocolTCP.Options())
+        guard let endpointPort = NWEndpoint.Port(rawValue: port) else { return nil }
         return NWConnection(host: NWEndpoint.Host(host),
-                            port: NWEndpoint.Port(rawValue: port)!,
+                            port: endpointPort,
                             using: parameters)
     }
 
@@ -285,7 +299,10 @@ final class FTPUploader {
         let parts = line[line.index(after: open)..<close]
             .split(separator: ",")
             .map { Int($0.trimmingCharacters(in: .whitespaces)) ?? -1 }
-        guard parts.count == 6, parts.allSatisfy({ $0 >= 0 }) else { return nil }
+        // Every field is one byte of the address/port; anything outside
+        // 0...255 is a malformed reply, and the resulting port must fit
+        // a UInt16 (parts[4]*256 + parts[5] <= 65535 by construction).
+        guard parts.count == 6, parts.allSatisfy({ (0...255).contains($0) }) else { return nil }
         return parts[4] * 256 + parts[5]
     }
 }
