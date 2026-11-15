@@ -192,7 +192,7 @@ let thumb = makeThumbnailPNG(mesh: cube, size: 128)
 check("thumbnail_is_png", thumb.count > 100 && thumb[0] == 0x89 && thumb[1] == 0x50,
       "\(thumb.count) bytes")
 
-let threeMF = buildThreeMF(gcode: gcode, modelName: "cube20.stl", settings: settings,
+let threeMF = buildThreeMF(gcode: gcode, modelName: "cube20.stl", mesh: cube, settings: settings,
                            estimatedSeconds: cubeResult.estimatedSeconds,
                            filamentUsedGrams: cubeResult.filamentUsedGrams,
                            layerCount: cubeResult.layerCount,
@@ -219,6 +219,30 @@ let md5Actual = entries["Metadata/plate_1.gcode.md5"].flatMap { String(data: $0,
 check("threemf_md5_uppercase", md5Actual == md5Expected, "file: \(md5Actual ?? "missing")")
 let sliceInfo = entries["Metadata/slice_info.config"].flatMap { String(data: $0, encoding: .utf8) } ?? ""
 check("threemf_slice_info", sliceInfo.contains("<filament") && sliceInfo.contains("prediction"))
+
+// Model side of the package (v1.3.3 regression tests): up to v1.3.2 the
+// 3MF shipped an empty 3dmodel.model and no mesh file while
+// model_settings.config referenced object id 2 — the A1 mini rejected
+// it with "unable to parse the file" [0500-4003 010800]. The package
+// must now carry the real, cross-referenced model geometry.
+let objectModel = entries["3D/Objects/object_1.model"].flatMap { String(data: $0, encoding: .utf8) } ?? ""
+check("threemf_object_model_present", !objectModel.isEmpty)
+check("threemf_object_vertices",
+      objectModel.components(separatedBy: "<vertex ").count - 1 == 8,
+      "cube must dedupe to 8 vertices")
+check("threemf_object_triangles",
+      objectModel.components(separatedBy: "<triangle ").count - 1 == cube.triangles.count,
+      "want \(cube.triangles.count)")
+let model3DText = entries["3D/3dmodel.model"].flatMap { String(data: $0, encoding: .utf8) } ?? ""
+check("threemf_model_refs",
+      model3DText.contains("p:path=\"/3D/Objects/object_1.model\"")
+        && model3DText.contains("<item objectid=\"2\""),
+      "3dmodel.model must reference the mesh object and build it")
+check("threemf_model_rels", entries["3D/_rels/3dmodel.model.rels"] != nil)
+let modelSettingsText = entries["Metadata/model_settings.config"].flatMap { String(data: $0, encoding: .utf8) } ?? ""
+check("threemf_model_settings_part",
+      modelSettingsText.contains("<part id=\"1\"")
+        && modelSettingsText.contains("face_count=\"\(cube.triangles.count)\""))
 
 // MARK: - Frame slice (hole must stay empty)
 

@@ -106,6 +106,26 @@ share-sheet-first with a separate, clearly labelled plain-G-code
 option. The old Save buttons were removed — the share sheet already
 includes “Save to Files”, without depending on the broken picker.
 
+### v1.3.3: embed the real model geometry in the .gcode.3mf
+
+First successful WiFi send (v1.3.2, 2026-11-15) reached the printer,
+which rejected the job: "Task stopped because the device was unable
+to parse the file. Please resend your job. [0500-4003 010800]".
+Diffing the shipped file against the genuine Bambu Studio golden
+export convicted the package's model side: SlicePad shipped an EMPTY
+`3D/3dmodel.model` (no object, no build item) and no mesh file at
+all, while `model_settings.config` referenced object id 2 — a
+structurally broken 3MF. (Cleared in the same audit: zip structure
+and CRCs, G-code md5, the thumbnail PNG, and `printer_model_id`
+"N1", which is the A1 mini's real id from its machine profile; the
+golden's "" is a Studio CLI quirk.) v1.3.3 embeds the mesh exactly
+as Studio does: `3D/Objects/object_1.model` with the deduplicated,
+bbox-centred mesh, a `3dmodel.model` whose object id 2 components
+that file and whose build item places it at the plate bbox min,
+`3D/_rels/3dmodel.model.rels`, and the golden's per-part block
+(matrix, source offsets, mesh_stat) in `model_settings.config`.
+Harness regression tests assert the whole cross-reference web.
+
 ### v1.3.2: send-over-WiFi crash fix
 
 First device report of a WiFi send (2026-11-15): the app crashed the

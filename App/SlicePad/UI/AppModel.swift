@@ -404,6 +404,7 @@ final class AppModel: ObservableObject {
         let plateMax = Vec2(x: mesh.maxB.x + offX, y: mesh.maxB.y + offY)
         return buildThreeMF(gcode: result.gcode,
                             modelName: mesh.name,
+                            mesh: mesh,
                             settings: effectiveSettings,
                             estimatedSeconds: result.estimatedSeconds,
                             filamentUsedGrams: result.filamentUsedGrams,

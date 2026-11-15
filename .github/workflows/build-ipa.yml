@@ -64,7 +64,7 @@ jobs:
                   ok = False
           version = plist.get("CFBundleShortVersionString")
           print(f"CFBundleShortVersionString = {version!r}")
-          if version != "1.3.2":
+          if version != "1.3.3":
               ok = False
           # The bundled project settings must name the plate SlicePad
           # actually slices for (the golden file originally said

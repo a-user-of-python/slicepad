@@ -36,8 +36,16 @@ private func xmlEscape(_ s: String) -> String {
 /// Fixed 2-decimal formatting (golden used_m / used_g style: "1.26", "0.00").
 private func fmt2(_ v: Double) -> String { String(format: "%.2f", v) }
 
+/// Coordinate formatting in the golden's style: integers print without a
+/// decimal point ("-10", "10"), everything else as the shortest
+/// round-trip decimal ("80.00001").
+private func fmtCoord(_ v: Double) -> String {
+    if v == v.rounded() && abs(v) < 1e15 { return String(Int(v)) }
+    return String(v)
+}
+
 /// Build a complete .gcode.3mf (ZIP, stored entries) for one plate.
-public func buildThreeMF(gcode: String, modelName: String, settings: SliceSettings,
+public func buildThreeMF(gcode: String, modelName: String, mesh: Mesh, settings: SliceSettings,
                          estimatedSeconds: Double, filamentUsedGrams: Double,
                          layerCount: Int, bboxMin: Vec2, bboxMax: Vec2,
                          thumbnailPNG: Data, projectSettingsJSON: String) -> Data {
@@ -96,15 +104,42 @@ public func buildThreeMF(gcode: String, modelName: String, settings: SliceSettin
     </config>
     """
 
-    // Golden model_settings shape. The golden's per-part uuid / matrix /
-    // mesh_stat block describes the source mesh, which buildThreeMF does
-    // not receive, so only the object + plate structure is reproduced.
+    // Model geometry placement, golden-style: the mesh in
+    // 3D/Objects/object_1.model is centred on its own bbox centre, the
+    // component transform in 3dmodel.model moves it back by that centre,
+    // and the build item transform places it at the plate bbox min.
+    let meshMin = mesh.minB, meshMax = mesh.maxB
+    let center = Vec3(x: (meshMin.x + meshMax.x) / 2.0,
+                      y: (meshMin.y + meshMax.y) / 2.0,
+                      z: (meshMin.z + meshMax.z) / 2.0)
+    let partUUID: String = {
+        let hex = Insecure.MD5.hash(data: Data("\(modelName)#\(mesh.triangles.count)".utf8))
+            .map { String(format: "%02x", $0) }.joined()
+        let h = Array(hex)
+        func seg(_ r: Range<Int>) -> String { String(h[r]) }
+        return "\(seg(0..<8))-\(seg(8..<12))-\(seg(12..<16))-\(seg(16..<20))-\(seg(20..<32))"
+    }()
+
+    // Golden model_settings shape, including the per-part block (matrix,
+    // source offsets, mesh_stat) that describes the source mesh.
     let modelSettings = """
     <?xml version="1.0" encoding="UTF-8"?>
     <config>
       <object id="2">
         <metadata key="name" value="\(xmlEscape(modelName))"/>
         <metadata key="extruder" value="1"/>
+        <metadata face_count="\(mesh.triangles.count)"/>
+        <part id="1" subtype="normal_part" uuid="\(partUUID)">
+          <metadata key="name" value="\(xmlEscape(modelName))"/>
+          <metadata key="matrix" value="1 0 0 \(fmtCoord(center.x)) 0 1 0 \(fmtCoord(center.y)) 0 0 1 \(fmtCoord(center.z)) 0 0 0 1"/>
+          <metadata key="source_file" value="\(xmlEscape(modelName))"/>
+          <metadata key="source_object_id" value="0"/>
+          <metadata key="source_volume_id" value="0"/>
+          <metadata key="source_offset_x" value="\(fmtCoord(center.x))"/>
+          <metadata key="source_offset_y" value="\(fmtCoord(center.y))"/>
+          <metadata key="source_offset_z" value="\(fmtCoord(center.z))"/>
+          <mesh_stat face_count="\(mesh.triangles.count)" edges_fixed="0" degenerate_facets="0" facets_removed="0" facets_reversed="0" backwards_edges="0"/>
+        </part>
       </object>
       <plate>
         <metadata key="plater_id" value="1"/>
@@ -177,25 +212,86 @@ public func buildThreeMF(gcode: String, modelName: String, settings: SliceSettin
     </Relationships>
     """
 
-    // Golden-style 3dmodel.model root. Studio's export embeds the mesh
-    // under 3D/Objects/, but buildThreeMF receives no mesh, so resources
-    // and build stay empty here (sliced-file scaffolding only).
+    // The model side of the package, golden-shaped (v1.3.3). Up to
+    // v1.3.2 this shipped an EMPTY 3dmodel.model — no object, no build
+    // item, no mesh file — while model_settings.config referenced
+    // object id 2: a structurally broken 3MF that the A1 mini's parser
+    // rejected with "unable to parse the file" [0500-4003 010800] on
+    // the first real device send (2026-11-15). Now the real mesh is
+    // embedded exactly as Studio embeds it.
+    var vertexIndex: [String: Int] = [:]
+    var vertices: [Vec3] = []
+    var triangleIndices: [(Int, Int, Int)] = []
+    triangleIndices.reserveCapacity(mesh.triangles.count)
+    func index(of p: Vec3) -> Int {
+        let key = "\(p.x.bitPattern),\(p.y.bitPattern),\(p.z.bitPattern)"
+        if let existing = vertexIndex[key] { return existing }
+        let i = vertices.count
+        vertexIndex[key] = i
+        vertices.append(Vec3(x: p.x - center.x, y: p.y - center.y, z: p.z - center.z))
+        return i
+    }
+    for tri in mesh.triangles {
+        triangleIndices.append((index(of: tri.a), index(of: tri.b), index(of: tri.c)))
+    }
+    var objectModel = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:BambuStudio="http://schemas.bambulab.com/package/2021" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06" requiredextensions="p">
+     <metadata name="BambuStudio:3mfVersion">1</metadata>
+     <resources>
+      <object id="1" p:UUID="00010000-81cb-4c03-9d28-80fed5dfa1dc" type="model">
+       <mesh>
+        <vertices>
+
+    """
+    for v in vertices {
+        objectModel += "     <vertex x=\"\(fmtCoord(v.x))\" y=\"\(fmtCoord(v.y))\" z=\"\(fmtCoord(v.z))\"/>\n"
+    }
+    objectModel += "    </vertices>\n    <triangles>\n"
+    for t in triangleIndices {
+        objectModel += "     <triangle v1=\"\(t.0)\" v2=\"\(t.1)\" v3=\"\(t.2)\"/>\n"
+    }
+    objectModel += """
+        </triangles>
+       </mesh>
+      </object>
+     </resources>
+     <build/>
+    </model>
+    """
+
     let model3D = """
     <?xml version="1.0" encoding="UTF-8"?>
     <model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:BambuStudio="http://schemas.bambulab.com/package/2021" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06" requiredextensions="p">
      <metadata name="Application">SlicePad-1.0</metadata>
      <metadata name="BambuStudio:3mfVersion">1</metadata>
      <resources>
+      <object id="2" p:UUID="00000001-61cb-4c03-9d28-80fed5dfa1dc" type="model">
+       <components>
+        <component p:path="/3D/Objects/object_1.model" objectid="1" p:UUID="00010000-b206-40ff-9872-83e8017abed1" transform="1 0 0 0 1 0 0 0 1 \(fmtCoord(center.x)) \(fmtCoord(center.y)) \(fmtCoord(center.z))"/>
+       </components>
+      </object>
      </resources>
-     <build>
+     <build p:UUID="2c7c17d8-22b5-4d84-8835-1976022ea369">
+      <item objectid="2" p:UUID="00000002-b1ec-4553-aec9-835e5b724bb4" transform="1 0 0 0 1 0 0 0 1 \(fmtCoord(bboxMin.x)) \(fmtCoord(bboxMin.y)) 0" printable="1"/>
      </build>
     </model>
+    """
+
+    // Verbatim shape of the golden 3D/_rels/3dmodel.model.rels.
+    let model3DRels = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+     <Relationship Target="/3D/Objects/object_1.model" Id="rel-1" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>
+    </Relationships>
     """
 
     let entries: [(name: String, data: Data)] = [
         ("[Content_Types].xml", Data(contentTypes.utf8)),
         ("Metadata/plate_1.json", Data(plateJSON.utf8)),
         ("3D/3dmodel.model", Data(model3D.utf8)),
+        ("3D/_rels/3dmodel.model.rels", Data(model3DRels.utf8)),
+        ("3D/Objects/object_1.model", Data(objectModel.utf8)),
         ("Metadata/project_settings.config", Data(projectSettingsJSON.utf8)),
         ("Metadata/plate_1.gcode.md5", Data(md5.utf8)),
         ("Metadata/plate_1.gcode", gcodeData),
