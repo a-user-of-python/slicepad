@@ -251,12 +251,18 @@ check("list_excludes_non_stl", !listed.contains { $0.name == "notes.txt" })
 check("list_sizes", listed.first { $0.name == "BRACKET.STL" }?.sizeBytes == Int64(2))
 try? FileManager.default.removeItem(at: listRoot)
 
-// MARK: - Example STL seeding (fresh-install Documents folder)
+// MARK: - Example STL seeding (v1.3 semantics)
+//
+// v1.2 seeded only when NO STL existed anywhere under Documents and
+// swallowed write errors; on device a single old Inbox copy disabled
+// the seed forever, silently. v1.3 guarantees the seed file itself:
+// written whenever that one file is missing, whatever else the folder
+// holds; never overwritten once present; failures reported.
 
 let seedRoot = FileManager.default.temporaryDirectory
     .appendingPathComponent("slicepad-seed-test-\(ProcessInfo.processInfo.processIdentifier)")
-let seeded = seedExampleSTLIfNeeded(in: seedRoot)
-check("seed_when_empty", seeded, "no example written into an empty folder")
+check("seed_written_when_empty", ensureExampleSTL(in: seedRoot) == .written,
+      "no example written into an empty folder")
 let seededList = listLocalSTLFiles(in: seedRoot)
 check("seed_writes_example", seededList.map(\.name) == [exampleSTLFileName],
       "got \(seededList.map(\.relativePath))")
@@ -270,19 +276,104 @@ if let seededURL = seededList.first?.url, let seededData = try? Data(contentsOf:
     check("seed_cube_loads", false, "seeded file did not parse as an STL")
     check("seed_cube_is_20mm", false, "seeded file did not parse as an STL")
 }
-check("seed_noop_when_present", !seedExampleSTLIfNeeded(in: seedRoot),
-      "seeded again over an existing STL")
+check("seed_already_present_noop", ensureExampleSTL(in: seedRoot) == .alreadyPresent,
+      "second launch did not report the seed already present")
+// Never overwrites: replace the seed with user content; it must survive.
+let seedURL = seedRoot.appendingPathComponent(exampleSTLFileName)
+try? Data("mine".utf8).write(to: seedURL)
+check("seed_never_overwrites",
+      ensureExampleSTL(in: seedRoot) == .alreadyPresent
+        && (try? Data(contentsOf: seedURL)) == Data("mine".utf8),
+      "an existing seed file was overwritten")
 try? FileManager.default.removeItem(at: seedRoot)
 
-// A file arriving via the Inbox (Open-in) also counts as "has an STL".
+// v1.2 regression: another STL in the folder must NOT block the seed.
+let otherRoot = FileManager.default.temporaryDirectory
+    .appendingPathComponent("slicepad-seed-other-\(ProcessInfo.processInfo.processIdentifier)")
+try? FileManager.default.createDirectory(at: otherRoot, withIntermediateDirectories: true)
+try? Data("x".utf8).write(to: otherRoot.appendingPathComponent("part.stl"))
+check("seed_written_despite_other_stl", ensureExampleSTL(in: otherRoot) == .written,
+      "seed blocked by an unrelated STL in the folder (the v1.2 bug)")
+check("seed_and_other_coexist",
+      listLocalSTLFiles(in: otherRoot).map(\.name).sorted() == [exampleSTLFileName, "part.stl"].sorted(),
+      "got \(listLocalSTLFiles(in: otherRoot).map(\.name))")
+try? FileManager.default.removeItem(at: otherRoot)
+
+// v1.2 regression: an STL delivered via the Inbox (Open-in) must NOT
+// block the seed either.
 let inboxRoot = FileManager.default.temporaryDirectory
     .appendingPathComponent("slicepad-seed-inbox-\(ProcessInfo.processInfo.processIdentifier)")
 try? FileManager.default.createDirectory(at: inboxRoot.appendingPathComponent("Inbox"),
                                          withIntermediateDirectories: true)
 try? Data("x".utf8).write(to: inboxRoot.appendingPathComponent("Inbox/delivered.stl"))
-check("seed_skips_when_inbox_has_stl", !seedExampleSTLIfNeeded(in: inboxRoot),
-      "seeded despite an STL in the Inbox")
+check("seed_written_despite_inbox_stl", ensureExampleSTL(in: inboxRoot) == .written,
+      "seed blocked by an STL in the Inbox (the v1.2 bug)")
 try? FileManager.default.removeItem(at: inboxRoot)
+
+// Failures are reported with a reason, never swallowed: a root path
+// that is a regular file cannot be created or written into.
+let fileRoot = FileManager.default.temporaryDirectory
+    .appendingPathComponent("slicepad-seed-file-\(ProcessInfo.processInfo.processIdentifier)")
+try? Data("x".utf8).write(to: fileRoot)
+if case .failed(let message) = ensureExampleSTL(in: fileRoot) {
+    check("seed_failure_reported", !message.isEmpty, "failed with an empty message")
+} else {
+    check("seed_failure_reported", false, "an unusable root did not report .failed")
+}
+try? FileManager.default.removeItem(at: fileRoot)
+
+// MARK: - Slice outputs saved into Documents (v1.3)
+//
+// Every finished slice writes "<name>.gcode.3mf" and "<name>.gcode"
+// into Documents. The plain .gcode export must be byte-for-byte the
+// G-code embedded in the 3MF — one source string, never a re-slice.
+
+let outRoot = FileManager.default.temporaryDirectory
+    .appendingPathComponent("slicepad-outputs-\(ProcessInfo.processInfo.processIdentifier)")
+let writtenOutputs = try? writeSliceOutputs(in: outRoot, baseName: "cube20",
+                                            gcode: gcode, threeMF: threeMF)
+check("outputs_two_files", writtenOutputs?.count == 2,
+      "got \(writtenOutputs?.map(\.lastPathComponent) ?? [])")
+let exportedGcode = try? Data(contentsOf: outRoot.appendingPathComponent("cube20.gcode"))
+check("export_gcode_is_slice_gcode", exportedGcode == Data(gcode.utf8),
+      "exported .gcode differs from the sliced G-code")
+let writtenThreeMF = try? Data(contentsOf: outRoot.appendingPathComponent("cube20.gcode.3mf"))
+check("outputs_3mf_bytes_match", writtenThreeMF == threeMF,
+      "written .gcode.3mf differs from the packaged container")
+var embeddedGcode: Data?
+if let writtenThreeMF {
+    var scan = 0
+    while scan + 30 <= writtenThreeMF.count && u32(writtenThreeMF, scan) == 0x0403_4B50 {
+        let entrySize = u32(writtenThreeMF, scan + 18)
+        let entryNameLen = u16(writtenThreeMF, scan + 26)
+        let entryExtraLen = u16(writtenThreeMF, scan + 28)
+        let entryName = String(data: writtenThreeMF[(scan + 30)..<(scan + 30 + entryNameLen)],
+                               encoding: .utf8) ?? ""
+        let entryStart = scan + 30 + entryNameLen + entryExtraLen
+        if entryName == "Metadata/plate_1.gcode" {
+            embeddedGcode = writtenThreeMF[entryStart..<(entryStart + entrySize)]
+        }
+        scan = entryStart + entrySize
+    }
+}
+check("export_gcode_matches_3mf_embedded", embeddedGcode != nil && embeddedGcode == exportedGcode,
+      "exported .gcode is not the G-code embedded in the .gcode.3mf")
+
+try? Data("nope".utf8).write(to: outRoot.appendingPathComponent("notes.txt"))
+try? Data("x".utf8).write(to: outRoot.appendingPathComponent("model.stl"))
+let listedOutputs = listLocalOutputFiles(in: outRoot)
+check("outputs_listed", listedOutputs.count == 2
+      && listedOutputs.contains { $0.name == "cube20.gcode" }
+      && listedOutputs.contains { $0.name == "cube20.gcode.3mf" },
+      "got \(listedOutputs.map(\.relativePath))")
+check("outputs_kind_flags",
+      listedOutputs.first { $0.name == "cube20.gcode.3mf" }?.isThreeMF == true
+        && listedOutputs.first { $0.name == "cube20.gcode" }?.isThreeMF == false)
+check("outputs_name_matcher",
+      isSliceOutputFileName("a.GCODE") && isSliceOutputFileName("a.gcode.3mf")
+        && !isSliceOutputFileName("a.stl") && !isSliceOutputFileName("gcode.txt")
+        && !isSliceOutputFileName("a.3mf"))
+try? FileManager.default.removeItem(at: outRoot)
 
 // MARK: - Sample outputs for CI artifact inspection
 

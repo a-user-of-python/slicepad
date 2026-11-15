@@ -115,9 +115,9 @@ final class AppModel: ObservableObject {
 
     @Published var shareItems: [Any] = []
     @Published var showingShare = false
-    @Published var exportDocument: ExportDocument?
-    @Published var exportFilename = "model.gcode.3mf"
-    @Published var showingExporter = false
+    /// Sliced output files currently in the Documents folder, refreshed
+    /// after every slice and whenever the file list is opened.
+    @Published var outputFiles: [LocalOutputFile] = []
 
     // MARK: Bundle resources
 
@@ -193,14 +193,22 @@ final class AppModel: ObservableObject {
             self?.appendLog(connected ? "Printer connected." : "Printer disconnected.")
         }
 
-        // Materialise the shared Documents folder and seed a sample
-        // model: an app's Files folder only appears (for sideloaded
-        // installs) once something has been written into Documents,
-        // and a fresh install otherwise has nothing to slice. Runs on
-        // every launch; seeds only when no STL exists yet.
-        if seedExampleSTLIfNeeded(in: documentsDirectory) {
+        // Guarantee the sample model in the shared Documents folder on
+        // every launch. v1.2 seeded only when the folder held no STL
+        // at all (an old Inbox copy silently disabled it forever) and
+        // swallowed write errors; v1.3 writes the seed whenever that
+        // one file is missing and reports every outcome. A failure is
+        // logged AND put in the status line — never silent.
+        switch ensureExampleSTL(in: documentsDirectory) {
+        case .written:
             appendLog("Added \(exampleSTLFileName) to the SlicePad folder — open it from Open STL to try a test slice.")
+        case .alreadyPresent:
+            break
+        case .failed(let message):
+            appendLog("Sample file: \(message)")
+            statusText = "Could not write the sample file into the SlicePad folder: \(message)"
         }
+        refreshOutputFiles()
     }
 
     private func persistSettings() {
@@ -318,6 +326,25 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Every sliced output file in the Documents folder, newest first.
+    func localOutputFiles() -> [LocalOutputFile] {
+        listLocalOutputFiles(in: documentsDirectory)
+    }
+
+    func refreshOutputFiles() {
+        outputFiles = localOutputFiles()
+    }
+
+    func deleteLocalOutput(_ file: LocalOutputFile) {
+        do {
+            try FileManager.default.removeItem(at: file.url)
+            appendLog("Deleted \(file.relativePath) from the SlicePad folder.")
+        } catch {
+            appendLog("Delete failed: \(error.localizedDescription)")
+        }
+        refreshOutputFiles()
+    }
+
     /// "Open in SlicePad" / share-sheet delivery (wired to .onOpenURL).
     /// The URL may be security-scoped (opened in place from another
     /// app's container) or a copy in Documents/Inbox; importSTL handles
@@ -358,6 +385,7 @@ final class AppModel: ObservableObject {
                 self.isSlicing = false
                 self.statusText = "Sliced: \(sliced.layerCount) layers, estimate \(AppModel.formatDuration(sliced.estimatedSeconds))."
                 self.appendLog("Sliced \(mesh.name): \(sliced.layerCount) layers")
+                self.saveOutputsToDocuments()
             }
         }
     }
@@ -440,36 +468,59 @@ final class AppModel: ObservableObject {
         AppModel.sanitizedFilename(mesh?.name ?? "model")
     }
 
-    /// Writes both export files to a temp folder and presents the share sheet.
-    func shareExports() {
+    /// Persists the current slice into the Documents folder as
+    /// "<name>.gcode.3mf" + "<name>.gcode", so the output is reachable
+    /// in the Files app and in the in-app file list even when the
+    /// system document UI never opens. Failures are logged, not
+    /// swallowed.
+    func saveOutputsToDocuments() {
         guard let result, let threeMF = buildThreeMFData() else { return }
-        let base = exportBaseName
-        let dir = FileManager.default.temporaryDirectory
-        let threeMFURL = dir.appendingPathComponent("\(base).gcode.3mf")
-        let gcodeURL = dir.appendingPathComponent("\(base).gcode")
         do {
-            try threeMF.write(to: threeMFURL, options: .atomic)
-            try Data(result.gcode.utf8).write(to: gcodeURL, options: .atomic)
-            shareItems = [threeMFURL, gcodeURL]
+            let urls = try writeSliceOutputs(in: documentsDirectory,
+                                             baseName: exportBaseName,
+                                             gcode: result.gcode,
+                                             threeMF: threeMF)
+            appendLog("Saved \(urls.map(\.lastPathComponent).joined(separator: " + ")) to the SlicePad folder.")
+        } catch {
+            appendLog("Saving the sliced files to the SlicePad folder failed: \(error.localizedDescription)")
+        }
+        refreshOutputFiles()
+    }
+
+    /// Presents the share sheet with ONE export file, written to a
+    /// temp folder. The share sheet is the export path that always
+    /// works: it needs no Files folder and no system document picker,
+    /// and it still offers "Save to Files", AirDrop and everything
+    /// else. (The old Save buttons used .fileExporter — the same
+    /// system document UI that doesn't open on some installs — so
+    /// they were removed in v1.3.)
+    func shareExport(kind: ExportKind) {
+        guard let result else { return }
+        let base = exportBaseName
+        let url: URL
+        let data: Data
+        switch kind {
+        case .threeMF:
+            guard let threeMF = buildThreeMFData() else { return }
+            data = threeMF
+            url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("\(base).gcode.3mf")
+        case .gcode:
+            // The plain .gcode is the same G-code text that goes
+            // inside the .gcode.3mf — one source string, never a
+            // re-slice. External spool only: it carries no AMS
+            // slice_info, so the printer cannot load it via the AMS.
+            data = Data(result.gcode.utf8)
+            url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("\(base).gcode")
+        }
+        do {
+            try data.write(to: url, options: .atomic)
+            shareItems = [url]
             showingShare = true
         } catch {
             appendLog("Export failed: \(error.localizedDescription)")
         }
-    }
-
-    func prepareFileExport(kind: ExportKind) {
-        guard let result else { return }
-        let base = exportBaseName
-        switch kind {
-        case .threeMF:
-            guard let data = buildThreeMFData() else { return }
-            exportDocument = ExportDocument(data: data)
-            exportFilename = "\(base).gcode.3mf"
-        case .gcode:
-            exportDocument = ExportDocument(data: Data(result.gcode.utf8))
-            exportFilename = "\(base).gcode"
-        }
-        showingExporter = true
     }
 
     enum ExportKind { case threeMF, gcode }
@@ -606,16 +657,3 @@ final class AppModel: ObservableObject {
     }
 }
 
-// MARK: - ExportDocument (for .fileExporter "Save to Files")
-
-struct ExportDocument: FileDocument {
-    static var readableContentTypes: [UTType] { [.item] }
-    var data: Data
-    init(data: Data) { self.data = data }
-    init(configuration: ReadConfiguration) throws {
-        data = configuration.file.regularFileContents ?? Data()
-    }
-    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
-        FileWrapper(regularFileWithContents: data)
-    }
-}

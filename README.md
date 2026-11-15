@@ -30,8 +30,12 @@ and the LAN protocol is in [RESEARCH.md](RESEARCH.md).
   moves, shown in the app and written into the file header.
 - **Output: `.gcode.3mf`** — the container the A1 mini needs for AMS use,
   preview and WiFi start (plain `.gcode` can't drive the AMS; the research
-  explains why). A plain `.gcode` export is included, labelled
-  *external spool only*.
+  explains why). A plain `.gcode` export is included too, labelled
+  **“Export .gcode — External spool only — no AMS”**; it is the same
+  G-code that goes inside the `.gcode.3mf`, never a re-slice. Every
+  finished slice is saved into the app's folder automatically and can
+  be exported through the share sheet, so getting files out never
+  depends on the Files folder or the system document picker.
 - **WiFi send + AMS sync**: discovers the printer on the LAN (or takes an
   IP), reads the AMS lite's loaded filaments (type, colour, preset) and
   printer status over MQTT, uploads the sliced file over FTPS and can
@@ -50,11 +54,12 @@ and the LAN protocol is in [RESEARCH.md](RESEARCH.md).
 The iOS system document picker doesn't open reliably on every install,
 so the primary import path doesn't use it:
 
-1. **Open SlicePad once after installing it.** An app's Files folder
-   only appears once the app has written into it, so on first launch
-   SlicePad seeds its folder with a sample model (`Example Cube.stl`,
-   a 20 mm cube — handy for a first test slice). From then on the
-   folder exists at **On My iPad → SlicePad** in the Files app.
+1. **Open SlicePad once after installing it.** On every launch
+   SlicePad makes sure its folder contains a sample model
+   (`Example Cube.stl`, a 20 mm cube — handy for a first test slice):
+   the file is written whenever it is missing, whatever else the
+   folder already holds, and if the write ever fails the app says so
+   in its status line and log instead of staying silent.
 2. In the **Files** app, copy your `.stl` into **On My iPad → SlicePad**
    (the app's shared Documents folder).
 3. In SlicePad, tap **Open STL** and pick the file from the in-app list.
@@ -63,6 +68,43 @@ Sharing works too: from Files, a Safari download or anywhere else, use
 **Share → Open in SlicePad** and the file loads directly (it also lands
 in the in-app list). The toolbar's **System File Picker** button remains
 as a fallback for installs where the standard picker works.
+
+Sliced files land in the same folder automatically
+(`<name>.gcode.3mf` and `<name>.gcode`) and are listed in the same
+**Open STL** screen under **Sliced output**, each with its own Share
+button — so even on an install where the Files folder never appears,
+the in-app list plus the share sheet always provide a way in and out.
+
+### File sharing: what was actually wrong (fixed in v1.3)
+
+v1.2 tried to make the Files folder appear by seeding a sample STL on
+launch, and on a real iPad the folder still never showed. Checking the
+shipped v1.2 IPA and the code showed the plist was never the problem —
+`UIFileSharingEnabled` and `LSSupportsOpeningDocumentsInPlace` are both
+present and true in the built app, and the seed code is in the binary.
+The real defects were in the app's own logic:
+
+1. **The seed could skip itself forever.** It only wrote when *no* STL
+   existed anywhere in the folder, Inbox included. One file delivered
+   earlier through “Open in” (which lands in `Documents/Inbox`) — or
+   anything copied in while testing v1.1 — tripped that condition on
+   every launch, so the write the folder depended on never happened.
+2. **Write failures were invisible.** Directory creation used `try?`
+   and a failed file write returned a plain `false` that nobody
+   logged. If the write ever failed, there was no trace anywhere.
+3. **Sliced output never reached the folder at all.** Exports existed
+   only in the temporary folder behind the share sheet, or behind the
+   “Save” buttons, which use the system document exporter — the same
+   system document UI that doesn't open on every install. Nothing was
+   ever written into Documents after slicing, so even a working Files
+   folder would have shown no output files.
+
+v1.3 fixes all three: the seed file is guaranteed (written whenever
+that one file is missing; outcomes logged, failures shown in the UI),
+every slice is saved into the folder and listed in-app, and export is
+share-sheet-first with a separate, clearly labelled plain-G-code
+option. The old Save buttons were removed — the share sheet already
+includes “Save to Files”, without depending on the broken picker.
 
 ## Printer setup (one time)
 

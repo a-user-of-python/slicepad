@@ -56,14 +56,19 @@ func listLocalSTLFiles(in root: URL, fileManager: FileManager = .default) -> [Lo
 
 // MARK: - Example file seeding
 //
-// An app's Files folder (On My iPad → SlicePad) does not materialise for
-// sideloaded installs until the app has actually written into its
-// Documents directory — and on a fresh install there is also nothing to
-// slice yet. So on every launch the app calls
-// `seedExampleSTLIfNeeded(in:)`: it creates Documents if needed and,
-// only when no STL exists anywhere under it (Inbox included), writes a
-// small sample cube. Idempotent and cheap: one directory enumeration,
-// and once the user has any STL of their own the seed never comes back.
+// v1.2 seeded the example cube only when NO STL existed anywhere under
+// Documents (Inbox included), and swallowed every write error. On a
+// real device that meant the seed silently never ran: a single STL
+// delivered earlier via "Open in" (which lands in Documents/Inbox) —
+// or any file copied in during earlier testing — tripped the guard on
+// every launch, forever, and if the write itself failed there was no
+// log line anywhere to say so. v1.3 therefore guarantees the seed file
+// itself: on every launch `ensureExampleSTL(in:)` creates Documents if
+// needed and writes the example cube whenever that one file is
+// missing, regardless of what else is in the folder. It never
+// overwrites an existing seed file, and every outcome — written,
+// already present, failed (with the error text) — is reported to the
+// caller so the app can log it and show it in the UI.
 
 /// File name of the seeded sample model.
 let exampleSTLFileName = "Example Cube.stl"
@@ -124,20 +129,117 @@ func exampleCubeSTLData(side: Double = 20) -> Data {
     return out
 }
 
-/// Ensures `root` (the app's Documents folder) exists and contains at
-/// least one STL; writes the example cube when it contains none.
-/// Returns true when the example file was written. Never overwrites:
-/// when any `.stl` is already present — including in the Inbox
-/// subfolder — nothing is written.
-@discardableResult
-func seedExampleSTLIfNeeded(in root: URL, fileManager: FileManager = .default) -> Bool {
-    try? fileManager.createDirectory(at: root, withIntermediateDirectories: true)
-    guard listLocalSTLFiles(in: root, fileManager: fileManager).isEmpty else { return false }
+/// Outcome of `ensureExampleSTL(in:)`. `.failed` carries the error's
+/// description so the caller can surface it — a seed failure must never
+/// be silent again (that was the v1.2 bug).
+enum ExampleSeedOutcome: Equatable {
+    case written
+    case alreadyPresent
+    case failed(String)
+}
+
+/// Ensures `root` (the app's Documents folder) exists and contains the
+/// example cube, writing it when that specific file is missing — no
+/// matter what other files the folder already holds. Never overwrites
+/// an existing seed file.
+func ensureExampleSTL(in root: URL, fileManager: FileManager = .default) -> ExampleSeedOutcome {
     do {
-        try exampleCubeSTLData().write(to: root.appendingPathComponent(exampleSTLFileName),
-                                       options: .atomic)
-        return true
+        try fileManager.createDirectory(at: root, withIntermediateDirectories: true)
     } catch {
-        return false
+        return .failed("could not create the SlicePad folder: \(error.localizedDescription)")
     }
+    let target = root.appendingPathComponent(exampleSTLFileName)
+    if fileManager.fileExists(atPath: target.path) {
+        return .alreadyPresent
+    }
+    do {
+        try exampleCubeSTLData().write(to: target, options: .atomic)
+        return .written
+    } catch {
+        return .failed("could not write \(exampleSTLFileName): \(error.localizedDescription)")
+    }
+}
+
+// MARK: - Sliced output files in Documents
+//
+// Sliced output used to exist only in the temporary folder (for the
+// share sheet) or behind the system document exporter — which does not
+// open on every install. Since v1.3 every finished slice is ALSO
+// written into Documents next to the STLs, so the files can be reached
+// three ways that do not depend on each other: the Files app folder,
+// the in-app list below, and the share sheet.
+
+struct LocalOutputFile: Equatable, Identifiable {
+    /// Full URL of the file.
+    let url: URL
+    /// Display name (last path component).
+    let name: String
+    /// Path relative to the scanned root.
+    let relativePath: String
+    /// File size in bytes (0 when unknown).
+    let sizeBytes: Int64
+    /// Last modification date (distant past when unknown).
+    let modified: Date
+
+    var id: URL { url }
+
+    /// True for the AMS container, false for plain G-code.
+    var isThreeMF: Bool { name.lowercased().hasSuffix(".gcode.3mf") }
+}
+
+/// True when a file name is a SlicePad output: "<name>.gcode" or
+/// "<name>.gcode.3mf" (case-insensitive).
+func isSliceOutputFileName(_ name: String) -> Bool {
+    let lower = name.lowercased()
+    return lower.hasSuffix(".gcode") || lower.hasSuffix(".gcode.3mf")
+}
+
+/// Recursively lists every sliced output file under `root`, newest
+/// first, ties broken by relative path.
+func listLocalOutputFiles(in root: URL, fileManager: FileManager = .default) -> [LocalOutputFile] {
+    let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
+    guard let enumerator = fileManager.enumerator(at: root,
+                                                  includingPropertiesForKeys: keys,
+                                                  options: [.skipsHiddenFiles]) else {
+        return []
+    }
+    let rootPath = root.standardizedFileURL.path
+    var found: [LocalOutputFile] = []
+    for case let url as URL in enumerator {
+        guard isSliceOutputFileName(url.lastPathComponent) else { continue }
+        let values = try? url.resourceValues(forKeys: Set(keys))
+        if let isFile = values?.isRegularFile, !isFile { continue }
+        let path = url.standardizedFileURL.path
+        let rel = path.hasPrefix(rootPath + "/")
+            ? String(path.dropFirst(rootPath.count + 1))
+            : url.lastPathComponent
+        found.append(LocalOutputFile(url: url,
+                                     name: url.lastPathComponent,
+                                     relativePath: rel,
+                                     sizeBytes: Int64(values?.fileSize ?? 0),
+                                     modified: values?.contentModificationDate ?? .distantPast))
+    }
+    return found.sorted {
+        if $0.modified != $1.modified { return $0.modified > $1.modified }
+        return $0.relativePath < $1.relativePath
+    }
+}
+
+/// Writes one slice's outputs into `root`: "<baseName>.gcode.3mf"
+/// (the AMS container) and "<baseName>.gcode" (the very same G-code
+/// text that is embedded in the container — one source string, two
+/// files, so the plain export can never drift from the 3MF).
+/// Returns the written URLs, 3MF first. Throws on any write failure;
+/// callers must log/surface it, never swallow it.
+func writeSliceOutputs(in root: URL,
+                       baseName: String,
+                       gcode: String,
+                       threeMF: Data,
+                       fileManager: FileManager = .default) throws -> [URL] {
+    try fileManager.createDirectory(at: root, withIntermediateDirectories: true)
+    let threeMFURL = root.appendingPathComponent("\(baseName).gcode.3mf")
+    let gcodeURL = root.appendingPathComponent("\(baseName).gcode")
+    try threeMF.write(to: threeMFURL, options: .atomic)
+    try Data(gcode.utf8).write(to: gcodeURL, options: .atomic)
+    return [threeMFURL, gcodeURL]
 }

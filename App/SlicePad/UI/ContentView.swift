@@ -63,10 +63,6 @@ struct ContentView: View {
                 model.importSTL(from: url)
             }
         }
-        .fileExporter(isPresented: $model.showingExporter,
-                      document: model.exportDocument,
-                      contentType: .item,
-                      defaultFilename: model.exportFilename) { _ in }
         .sheet(isPresented: $model.showingShare) {
             ShareSheet(items: model.shareItems)
         }
@@ -251,18 +247,20 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 8) {
             SectionHeader("Export")
             Button {
-                model.shareExports()
+                model.shareExport(kind: .threeMF)
             } label: {
-                Label("Share .gcode.3mf + .gcode", systemImage: "square.and.arrow.up")
-            }
-            .disabled(model.result == nil)
-            HStack {
-                Button("Save .gcode.3mf") { model.prepareFileExport(kind: .threeMF) }
-                Button("Save .gcode") { model.prepareFileExport(kind: .gcode) }
+                Label("Share .gcode.3mf — for AMS", systemImage: "square.and.arrow.up")
             }
             .buttonStyle(.bordered)
             .disabled(model.result == nil)
-            Text("Output is a .gcode.3mf for AMS use. Plain .gcode export works only with the external spool.")
+            Button {
+                model.shareExport(kind: .gcode)
+            } label: {
+                Label("Export .gcode — External spool only — no AMS", systemImage: "square.and.arrow.up")
+            }
+            .buttonStyle(.bordered)
+            .disabled(model.result == nil)
+            Text("Slicing also saves both files into the SlicePad folder automatically — open “Open STL” to see them under Sliced output and share them from there. The share sheet includes Save to Files and AirDrop, so export never depends on the Files folder appearing.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
