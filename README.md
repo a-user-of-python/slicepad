@@ -189,7 +189,7 @@ standard `macos-26` runner.
 
 ## Licence / credits
 
-SlicePad's own code is MIT (see repository). The G-code templates in
+SlicePad's own code is Apache-2.0 (see LICENSE). The G-code templates in
 `App/SlicePad/Resources/` are Bambu Lab's profile data from the
 BambuStudio project (GPLv3) — they are printer configuration data,
 reproduced so prints behave like Bambu Studio's own output; see
